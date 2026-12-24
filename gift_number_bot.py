@@ -2,6 +2,7 @@ import os
 import re
 import uuid
 import html
+import random
 import shutil
 import sqlite3
 import asyncio
@@ -21,6 +22,7 @@ from aiogram.types import (
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import (
+    FloodWaitError,
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
@@ -48,20 +50,88 @@ def is_admin(uid: Optional[int]) -> bool:
     return bool(uid and uid in ADMIN_IDS)
 
 
+DEVICE_PROFILES = [
+    {
+        "device_model": "iPhone 15 Pro",
+        "system_version": "iOS 17.6.1",
+        "app_version": "10.14.5",
+        "lang_code": "ar",
+        "system_lang_code": "ar-SA",
+    },
+    {
+        "device_model": "iPhone 14",
+        "system_version": "iOS 17.5.1",
+        "app_version": "10.13.2",
+        "lang_code": "en",
+        "system_lang_code": "en-US",
+    },
+    {
+        "device_model": "Samsung Galaxy S24 Ultra",
+        "system_version": "Android 14 (SDK 34)",
+        "app_version": "10.14.3",
+        "lang_code": "ar",
+        "system_lang_code": "ar-AE",
+    },
+    {
+        "device_model": "Pixel 8 Pro",
+        "system_version": "Android 14 (SDK 34)",
+        "app_version": "10.12.8",
+        "lang_code": "en",
+        "system_lang_code": "en-GB",
+    },
+    {
+        "device_model": "iPad Pro 12.9",
+        "system_version": "iPadOS 17.6",
+        "app_version": "10.14.1",
+        "lang_code": "ar",
+        "system_lang_code": "ar-SA",
+    },
+    {
+        "device_model": "MacBook Pro 16",
+        "system_version": "macOS 14.6.1",
+        "app_version": "10.14.4",
+        "lang_code": "en",
+        "system_lang_code": "en-US",
+    },
+]
+
+
+def _build_device_kwargs() -> dict:
+    """توليد بصمة جهاز عشوائية لكل محاولة تسجيل دخول."""
+    base = random.choice(DEVICE_PROFILES)
+    minor = random.randint(0, 9)
+    app_ver = f"{base['app_version']}.{minor}" if base["app_version"].count(".") == 1 else base["app_version"]
+    return {
+        "device_model": f"{base['device_model']} ({uuid.uuid4().hex[:4].upper()})",
+        "system_version": base["system_version"],
+        "app_version": app_ver,
+        "lang_code": base["lang_code"],
+        "system_lang_code": base["system_lang_code"],
+    }
+
+
+def _create_telethon_client(session_string: str = "", device_kwargs: Optional[dict] = None) -> TelegramClient:
+    kwargs = device_kwargs or _build_device_kwargs()
+    return TelegramClient(
+        StringSession(session_string),
+        API_ID,
+        API_HASH,
+        device_model=kwargs["device_model"],
+        system_version=kwargs["system_version"],
+        app_version=kwargs["app_version"],
+        lang_code=kwargs["lang_code"],
+        system_lang_code=kwargs["system_lang_code"],
+    )
+
+
 # ==============================================================================
 # 2. حالة الذاكرة المؤقتة والمراقبين
 # ==============================================================================
-# جلسات تسجيل الدخول الجارية للأدمن: {admin_id: dict}
 pending_admin_logins: dict[int, dict] = {}
-# انتظار ملف قاعدة البيانات للاستعادة: {admin_id: True}
 awaiting_db_restore: set[int] = set()
-# مراقبو Telethon النشطون: {token: TelegramClient}
 active_watchers: dict[str, TelegramClient] = {}
-# مهام المراقبين: {token: asyncio.Task}
 watcher_tasks: dict[str, asyncio.Task] = {}
-# أقفال منع إرسال الكود أكثر من مرة لنفس التوكن
 broadcast_locks: dict[str, asyncio.Lock] = {}
-# قفل عام أثناء استعادة قاعدة البيانات
 restore_lock = asyncio.Lock()
 
 
@@ -83,7 +153,6 @@ def _ensure_db_dir():
 
 
 def init_db():
-    """إنشاء الجداول وترقية الجداول القديمة تلقائياً بدون فقدان البيانات."""
     _ensure_db_dir()
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -231,7 +300,6 @@ def mark_claimed(token: str, code: str) -> bool:
 
 
 def export_db_snapshot(export_path: str):
-    """إنشاء نسخة احتياطية آمنة من قاعدة البيانات الحالية."""
     init_db()
     src = sqlite3.connect(DB_PATH)
     dst = sqlite3.connect(export_path)
@@ -243,7 +311,6 @@ def export_db_snapshot(export_path: str):
 
 
 def validate_sqlite_file(file_path: str) -> bool:
-    """التحقق من أن الملف المرفوع قاعدة بيانات SQLite سليمة وتحتوي جدول gift_numbers."""
     conn = None
     try:
         conn = sqlite3.connect(file_path)
@@ -278,7 +345,6 @@ def _is_telegram_official_msg(event) -> bool:
 
 
 async def broadcast_code(bot: Bot, token: str, code: str):
-    """إرسال أول كود جديد يصل فقط إلى المنتظرين، ثم إغلاق الرابط نهائياً."""
     lock = _get_lock(token)
     async with lock:
         gift = get_gift_number(token)
@@ -346,11 +412,10 @@ async def stop_all_watchers():
 
 
 async def start_watcher(bot: Bot, token: str, session_string: str):
-    """تشغيل مراقب دائم يلتقط فقط الرسائل الأحدث من baseline_msg_id."""
     if token in active_watchers:
         return
 
-    client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
+    client = _create_telethon_client(session_string)
     active_watchers[token] = client
 
     gift_init = get_gift_number(token)
@@ -393,7 +458,6 @@ async def start_watcher(bot: Bot, token: str, session_string: str):
             await stop_watcher(token)
             return
 
-        # لو كانت قاعدة البيانات مستوردة من نسخة قديمة بدون baseline_msg_id، نضبطه على آخر رسالة حالية
         try:
             await client.get_dialogs(limit=20)
             entity = await client.get_input_entity(777000)
@@ -456,7 +520,6 @@ async def start_watcher(bot: Bot, token: str, session_string: str):
 
 
 async def resume_all_watchers(bot: Bot):
-    """إعادة تشغيل المراقبين لجميع الأرقام المتاحة في قاعدة البيانات."""
     gifts = list_available_gifts()
     for g in gifts:
         await start_watcher(bot, g["token"], g["session_string"])
@@ -723,7 +786,8 @@ async def handle_text(message: Message, bot: Bot):
 
     if step == "await_phone":
         phone = text.replace(" ", "")
-        client = TelegramClient(StringSession(), API_ID, API_HASH)
+        device_kwargs = _build_device_kwargs()
+        client = _create_telethon_client(device_kwargs=device_kwargs)
         await client.connect()
         try:
             sent = await client.send_code_request(phone)
@@ -732,10 +796,22 @@ async def handle_text(message: Message, bot: Bot):
                 "client": client,
                 "phone": phone,
                 "phone_code_hash": sent.phone_code_hash,
+                "device_kwargs": device_kwargs,
             }
             await message.answer(
                 f"✅ تم إرسال الكود إلى <code>{html.escape(phone)}</code>.\n"
+                f"📱 الجهاز: <code>{html.escape(device_kwargs['device_model'])}</code>\n"
                 "أرسل الآن كود التحقق (أو /cancel للإلغاء).",
+                parse_mode="HTML",
+            )
+        except FloodWaitError as e:
+            await client.disconnect()
+            pending_admin_logins.pop(uid, None)
+            hours = round(e.seconds / 3600, 1)
+            await message.answer(
+                "⏳ <b>حظر مؤقت من تيليجرام (FloodWait)</b>\n"
+                f"يجب الانتظار <b>{e.seconds}</b> ثانية (~<b>{hours}</b> ساعة).\n"
+                "هذا القيد يرتبط غالباً بالرقم أو IP السيرفر (Render) وليس باسم الجهاز فقط.",
                 parse_mode="HTML",
             )
         except Exception as e:
