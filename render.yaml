@@ -1,0 +1,21 @@
+services:
+￼ type: worker
+name: custom-gift-number-bot
+env: python
+buildCommand: pip install -r requirements.txt
+startCommand: python gift_number_bot.py
+envVars:
+￼ key: GIFT_BOT_TOKEN
+sync: false
+￼ key: API_ID
+sync: false
+￼ key: API_HASH
+sync: false
+￼ key: GIFT_BOT_USERNAME
+value: YourGiftBot
+￼ key: BOT_CHANNEL
+value: "@YourChannel"
+￼ key: ADMIN_IDS
+sync: false
+￼ key: GIFT_DB_PATH
+value: gift_numbers.db
