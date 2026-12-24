@@ -166,15 +166,27 @@ def extract_code(text: Optional[str]) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _is_telegram_official_msg(event) -> bool:
+    sender_id = getattr(event, "sender_id", None)
+    chat_id = getattr(event, "chat_id", None)
+    return sender_id == 777000 or chat_id == 777000
+
+
 async def fetch_latest_code(session_string: str) -> Optional[str]:
     client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     try:
         await client.connect()
         if not await client.is_user_authorized():
+            print("[fetch_latest_code] Session is NOT authorized")
             return None
-        msgs = await client.get_messages(777000, limit=3)
+        try:
+            entity = await client.get_input_entity(777000)
+        except Exception:
+            entity = 777000
+        msgs = await client.get_messages(entity, limit=5)
         for msg in msgs:
-            code = extract_code(getattr(msg, "text", None))
+            txt = getattr(msg, "message", None) or getattr(msg, "text", None) or ""
+            code = extract_code(txt)
             if code:
                 return code
     except Exception as e:
@@ -240,20 +252,32 @@ async def start_watcher(bot: Bot, token: str, session_string: str):
     client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     active_watchers[token] = client
 
-    @client.on(events.NewMessage(from_users=777000))
+    @client.on(events.NewMessage(incoming=True))
     async def handler(event):
-        code = extract_code(event.raw_text)
+        if not _is_telegram_official_msg(event):
+            return
+        raw = event.raw_text or getattr(event.message, "message", "") or ""
+        code = extract_code(raw)
+        print(f"[watcher {token}] Got 777000 msg, code={code}")
         if code:
             await broadcast_code(bot, token, code)
 
     try:
         await client.connect()
         if not await client.is_user_authorized():
+            print(f"[watcher {token}] Not authorized")
             await stop_watcher(token)
             return
 
+        # تسخين الكاش لضمان استقبال التحديثات من 777000
+        try:
+            await client.get_dialogs(limit=10)
+        except Exception:
+            pass
+
         async def _runner():
             try:
+                print(f"[watcher {token}] Running...")
                 await client.run_until_disconnected()
             except asyncio.CancelledError:
                 pass
