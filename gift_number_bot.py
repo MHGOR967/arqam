@@ -7,6 +7,7 @@ import asyncio
 from datetime import datetime
 from typing import Optional
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
@@ -40,6 +41,7 @@ ADMIN_IDS = {
     if x.strip().isdigit()
 }
 DB_PATH = os.getenv("GIFT_DB_PATH", "gift_numbers.db")
+PORT = int(os.getenv("PORT", "10000") or "10000")
 
 pending_admin_logins: dict[int, dict] = {}
 active_watchers: dict[str, TelegramClient] = {}
@@ -290,7 +292,30 @@ async def shutdown_all():
 
 
 # ==============================================================================
-# 4. بوت Aiogram
+# 4. صفحة ويب وهمية (Health Check) لـ Render Web Service
+# ==============================================================================
+async def handle_health(request: web.Request) -> web.Response:
+    return web.Response(
+        text="OK - Gift Number Bot is running",
+        status=200,
+        content_type="text/plain",
+    )
+
+
+async def start_web_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", handle_health)
+    app.router.add_get("/health", handle_health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+    await site.start()
+    print(f"[Web server] Listening on 0.0.0.0:{PORT}")
+    return runner
+
+
+# ==============================================================================
+# 5. بوت Aiogram
 # ==============================================================================
 dp = Dispatcher()
 
@@ -506,6 +531,7 @@ async def main():
         raise RuntimeError("يرجى ضبط GIFT_BOT_TOKEN و API_ID و API_HASH و ADMIN_IDS في متغيرات البيئة.")
 
     init_db()
+    web_runner = await start_web_server()
     bot = Bot(token=BOT_TOKEN)
     await resume_watchers(bot)
     try:
@@ -513,6 +539,7 @@ async def main():
     finally:
         await shutdown_all()
         await bot.session.close()
+        await web_runner.cleanup()
 
 
 if __name__ == "__main__":
